@@ -1,0 +1,2 @@
+# ISSO-COISA-DO-CLAUDEe
+amogus
