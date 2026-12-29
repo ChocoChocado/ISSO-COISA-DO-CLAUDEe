@@ -1,0 +1,442 @@
+name: Compilar ShareX
+on:
+  push:
+  workflow_dispatch:
+env:
+  VersaoJogo: "2026.9.29"
+jobs:
+  compilar:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+      - name: Criar projeto
+        run: |
+          cat > ShareX.csproj <<'FIM_DO_ARQUIVO'
+          <Project Sdk="Microsoft.NET.Sdk">
+            <PropertyGroup>
+              <TargetFramework>net6.0</TargetFramework>
+              <AssemblyName>ShareX</AssemblyName>
+              <LangVersion>latest</LangVersion>
+            </PropertyGroup>
+            <ItemGroup>
+              <PackageReference Include="BepInEx.Unity.IL2CPP" Version="6.0.0-be.735" />
+              <PackageReference Include="BepInEx.IL2CPP.MSBuild" Version="2.1.0-rc.1" PrivateAssets="all" ExcludeAssets="runtime" />
+              <PackageReference Include="AmongUs.GameLibs.Steam" Version="$(VersaoJogo)" />
+            </ItemGroup>
+          </Project>
+          FIM_DO_ARQUIVO
+      - name: Criar fontes
+        run: |
+          cat > nuget.config <<'FIM_DO_ARQUIVO'
+          <?xml version="1.0" encoding="utf-8"?>
+          <configuration>
+            <packageSources>
+              <add key="nuget" value="https://api.nuget.org/v3/index.json" />
+              <add key="bepinex" value="https://nuget.bepinex.dev/v3/index.json" />
+            </packageSources>
+          </configuration>
+          FIM_DO_ARQUIVO
+      - name: Criar codigo
+        run: |
+          cat > ShareX.cs <<'FIM_DO_ARQUIVO'
+          using System;
+          using System.Collections.Generic;
+          using AmongUs.GameOptions;
+          using BepInEx;
+          using BepInEx.Configuration;
+          using BepInEx.Unity.IL2CPP;
+          using HarmonyLib;
+          using Hazel;
+          using UnityEngine;
+
+          namespace ShareXMod
+          {
+              [BepInPlugin("br.elgato.sharex", "ShareX", "1.0.0")]
+              [BepInProcess("Among Us.exe")]
+              public class ShareXPlugin : BasePlugin
+              {
+                  internal static ConfigEntry<float> CooldownMatar, CooldownFoto, AlcanceFoto, Cooldown28GB, Duracao28GB, Atraso28GB;
+
+                  public override void Load()
+                  {
+                      CooldownMatar = Config.Bind("ShareX", "CooldownMatarPelaFoto", 30f, new ConfigDescription("Segundos entre mortes pela foto",
+                          new AcceptableValueRange<float>(5f, 120f)));
+                      CooldownFoto = Config.Bind("ShareX", "CooldownFoto", 3f, new ConfigDescription("Segundos entre fotos",
+                          new AcceptableValueRange<float>(1f, 60f)));
+                      AlcanceFoto = Config.Bind("ShareX", "AlcanceFoto", 2f, new ConfigDescription("Distancia maxima para fotografar",
+                          new AcceptableValueRange<float>(0.5f, 5f)));
+                      Cooldown28GB = Config.Bind("ShareX", "Cooldown28GB", 45f, new ConfigDescription("Segundos entre usos do 28 GB",
+                          new AcceptableValueRange<float>(10f, 180f)));
+                      Duracao28GB = Config.Bind("ShareX", "Duracao28GB", 20f, new ConfigDescription("Quanto tempo as tarefas ficam pesadas",
+                          new AcceptableValueRange<float>(5f, 60f)));
+                      Atraso28GB = Config.Bind("ShareX", "Atraso28GB", 8f, new ConfigDescription("Espera extra em cada tarefa pesada",
+                          new AcceptableValueRange<float>(1f, 20f)));
+
+                      AddComponent<ShareXBehaviour>();
+                      new Harmony("br.elgato.sharex").PatchAll();
+                      Log.LogInfo("ShareX carregado");
+                  }
+              }
+
+              internal static class Estado
+              {
+                  internal const byte RpcId = 213;
+                  internal const byte MsgPapel = 0;
+                  internal const byte Msg28GB = 1;
+
+                  internal static byte ShareXId = 255;
+                  internal static readonly HashSet<byte> Fotos = new HashSet<byte>();
+                  internal static float ProntoFoto, ProntoMatar, Pronto28, Fim28;
+
+                  internal static void Resetar()
+                  {
+                      ShareXId = 255;
+                      Fotos.Clear();
+                      ProntoFoto = ProntoMatar = Pronto28 = Fim28 = 0f;
+                  }
+
+                  internal static void Enviar(byte tipo, byte valor)
+                  {
+                      MessageWriter w = AmongUsClient.Instance.StartRpcImmediately(
+                          PlayerControl.LocalPlayer.NetId, RpcId, SendOption.Reliable, -1);
+                      w.Write(tipo);
+                      w.Write(valor);
+                      AmongUsClient.Instance.FinishRpcImmediately(w);
+                      Receber(tipo, valor);
+                  }
+
+                  internal static void Receber(byte tipo, byte valor)
+                  {
+                      if (tipo == MsgPapel) ShareXId = valor;
+                      else if (tipo == Msg28GB) Fim28 = Time.time + ShareXPlugin.Duracao28GB.Value;
+                  }
+              }
+
+              [HarmonyPatch(typeof(PlayerControl), nameof(PlayerControl.HandleRpc))]
+              internal static class RpcPatch
+              {
+                  private static bool Prefix(PlayerControl __instance, byte __0, MessageReader __1)
+                  {
+                      if (__0 != Estado.RpcId) return true;
+                      if (__1.BytesRemaining < 2) return false;
+                      byte tipo = __1.ReadByte();
+                      byte valor = __1.ReadByte();
+
+                      // o sorteio so vale vindo do host; o 28 GB, so vindo do ShareX vivo
+                      if (tipo == Estado.MsgPapel)
+                      {
+                          if (__instance.OwnerId == AmongUsClient.Instance.HostId) Estado.Receber(tipo, valor);
+                      }
+                      else if (tipo == Estado.Msg28GB)
+                      {
+                          if (__instance.PlayerId == Estado.ShareXId && __instance.Data != null && !__instance.Data.IsDead
+                              && Time.time >= Estado.Fim28) Estado.Receber(tipo, valor);
+                      }
+                      return false;
+                  }
+              }
+
+              public class ShareXBehaviour : MonoBehaviour
+              {
+                  public ShareXBehaviour(IntPtr ptr) : base(ptr) { }
+
+                  private float inicioPartida;
+                  private bool mochilaAberta;
+                  private float fimFlash;
+                  private Vector3 posicaoVolta;
+                  private float horaVolta;
+
+                  // tarefa "pesada" (janela jogada para fora da tela enquanto carrega)
+                  private Minigame tarefaPresa;
+                  private Vector3 posicaoTarefa;
+                  private float fimCarregamento;
+                  private int ultimaTarefa;
+
+                  private static bool JogoLivre()
+                  {
+                      return AmongUsClient.Instance != null && AmongUsClient.Instance.NetworkMode == NetworkModes.FreePlay;
+                  }
+
+                  private static bool EmPartida()
+                  {
+                      return AmongUsClient.Instance != null && (AmongUsClient.Instance.IsGameStarted || JogoLivre())
+                          && ShipStatus.Instance != null && PlayerControl.LocalPlayer != null
+                          && PlayerControl.LocalPlayer.Data != null;
+                  }
+
+                  private static bool Vivo(PlayerControl p)
+                  {
+                      return p != null && p.Data != null && !p.Data.IsDead && !p.Data.Disconnected;
+                  }
+
+                  private static bool Tripulante(PlayerControl p)
+                  {
+                      return Vivo(p) && p.Data.Role != null && !p.Data.Role.IsImpostor;
+                  }
+
+                  private static bool SouShareX()
+                  {
+                      return Vivo(PlayerControl.LocalPlayer) && PlayerControl.LocalPlayer.PlayerId == Estado.ShareXId;
+                  }
+
+                  private static bool Livre()
+                  {
+                      return MeetingHud.Instance == null && ExileController.Instance == null
+                          && PlayerControl.LocalPlayer.CanMove;
+                  }
+
+                  private static List<PlayerControl> Jogadores()
+                  {
+                      var lista = new List<PlayerControl>();
+                      var todos = PlayerControl.AllPlayerControls;
+                      for (int i = 0; i < todos.Count; i++) lista.Add(todos[i]);
+                      return lista;
+                  }
+
+                  private static bool FotografouTodos()
+                  {
+                      foreach (var p in Jogadores())
+                          if (Tripulante(p) && !Estado.Fotos.Contains(p.PlayerId)) return false;
+                      return true;
+                  }
+
+                  private static PlayerControl AlvoDaCamera()
+                  {
+                      PlayerControl melhor = null;
+                      float dist = ShareXPlugin.AlcanceFoto.Value;
+                      Vector2 eu = PlayerControl.LocalPlayer.GetTruePosition();
+                      foreach (var p in Jogadores())
+                      {
+                          if (!Tripulante(p) || p.inVent || Estado.Fotos.Contains(p.PlayerId)) continue;
+                          float d = Vector2.Distance(eu, p.GetTruePosition());
+                          if (d <= dist) { dist = d; melhor = p; }
+                      }
+                      return melhor;
+                  }
+
+                  private void Update()
+                  {
+                      if (!EmPartida())
+                      {
+                          Estado.Resetar();
+                          inicioPartida = 0f;
+                          mochilaAberta = false;
+                          tarefaPresa = null;
+                          horaVolta = 0f;
+                          return;
+                      }
+
+                      if (inicioPartida == 0f) inicioPartida = Time.time;
+
+                      // sala de teste (Jogo Livre): voce vira Impostor e ShareX, sem sorteio
+                      if (JogoLivre() && Estado.ShareXId == 255 && Time.time - inicioPartida > 3f)
+                      {
+                          RoleManager.Instance.SetRole(PlayerControl.LocalPlayer, RoleTypes.Impostor);
+                          Estado.ShareXId = PlayerControl.LocalPlayer.PlayerId;
+                          Estado.ProntoMatar = Estado.Pronto28 = 0f;
+                      }
+
+                      // o host sorteia um ShareX entre os Impostores
+                      if (!JogoLivre() && AmongUsClient.Instance.AmHost && Estado.ShareXId == 255 && Time.time - inicioPartida > 3f)
+                      {
+                          var impostores = new List<PlayerControl>();
+                          foreach (var p in Jogadores())
+                              if (Vivo(p) && p.Data.Role != null && p.Data.Role.IsImpostor) impostores.Add(p);
+                          if (impostores.Count > 0)
+                              Estado.Enviar(Estado.MsgPapel, impostores[UnityEngine.Random.Range(0, impostores.Count)].PlayerId);
+                      }
+
+                      // cooldowns recomecam depois de cada reuniao
+                      if (MeetingHud.Instance != null || ExileController.Instance != null)
+                      {
+                          Estado.ProntoMatar = Time.time + ShareXPlugin.CooldownMatar.Value;
+                          Estado.Pronto28 = Time.time + ShareXPlugin.Cooldown28GB.Value;
+                          mochilaAberta = false;
+                          horaVolta = 0f;
+                      }
+
+                      // depois de matar pela foto, o ShareX volta para onde estava
+                      if (horaVolta > 0f && Time.time >= horaVolta)
+                      {
+                          horaVolta = 0f;
+                          PlayerControl.LocalPlayer.NetTransform.RpcSnapTo(posicaoVolta);
+                      }
+
+                      TarefasPesadas();
+                  }
+
+                  private void TarefasPesadas()
+                  {
+                      if (tarefaPresa != null)
+                      {
+                          if (Time.time >= fimCarregamento || MeetingHud.Instance != null)
+                          {
+                              tarefaPresa.transform.localPosition = posicaoTarefa;
+                              tarefaPresa = null;
+                          }
+                          return;
+                      }
+
+                      var jogo = Minigame.Instance;
+                      if (jogo == null) { ultimaTarefa = 0; return; }
+                      if (Time.time >= Estado.Fim28 || (!JogoLivre() && !Tripulante(PlayerControl.LocalPlayer))) return;
+                      if (jogo.MyNormTask == null || jogo.GetInstanceID() == ultimaTarefa) return;
+
+                      TaskTypes t = jogo.MyNormTask.TaskType;
+                      if (t != TaskTypes.UploadData && t != TaskTypes.FixWiring && t != TaskTypes.SwipeCard
+                          && t != TaskTypes.EmptyGarbage && t != TaskTypes.FuelEngines) return;
+
+                      // espera a animacao de abertura terminar antes de esconder
+                      ultimaTarefa = jogo.GetInstanceID();
+                      AgendarTarefaPesada(jogo);
+                  }
+
+                  private Minigame pendente;
+                  private float horaPrender;
+
+                  private void AgendarTarefaPesada(Minigame jogo)
+                  {
+                      pendente = jogo;
+                      horaPrender = Time.time + 0.4f;
+                  }
+
+                  private void LateUpdate()
+                  {
+                      if (pendente == null || Time.time < horaPrender) return;
+                      if (Minigame.Instance == pendente && MeetingHud.Instance == null)
+                      {
+                          tarefaPresa = pendente;
+                          posicaoTarefa = pendente.transform.localPosition;
+                          pendente.transform.localPosition = posicaoTarefa + new Vector3(0f, 100f, 0f);
+                          fimCarregamento = Time.time + ShareXPlugin.Atraso28GB.Value;
+                      }
+                      pendente = null;
+                  }
+
+                  private static string Rotulo(string nome, float pronto)
+                  {
+                      float falta = pronto - Time.time;
+                      return falta > 0f ? nome + "\n" + Mathf.CeilToInt(falta) + "s" : nome;
+                  }
+
+                  private static void Pintar(Rect r, Color cor)
+                  {
+                      Color antes = GUI.color;
+                      GUI.color = cor;
+                      GUI.DrawTexture(r, Texture2D.whiteTexture);
+                      GUI.color = antes;
+                  }
+
+                  private static bool Botao(Rect r, string texto, Color cor, bool ativo)
+                  {
+                      Pintar(r, ativo ? cor : new Color(0.25f, 0.25f, 0.25f, 0.9f));
+                      bool antes = GUI.enabled;
+                      GUI.enabled = antes && ativo;
+                      bool clicou = GUI.Button(r, texto);
+                      GUI.enabled = antes;
+                      return clicou;
+                  }
+
+                  private void OnGUI()
+                  {
+                      if (!EmPartida()) return;
+
+                      Matrix4x4 matrizAntes = GUI.matrix;
+                      try { Desenhar(); }
+                      finally { GUI.matrix = matrizAntes; }
+                  }
+
+                  private void Desenhar()
+                  {
+                      // desenha numa tela "virtual" de 720 de altura, para caber em qualquer resolucao
+                      float escala = Screen.height / 720f;
+                      GUI.matrix = Matrix4x4.Scale(new Vector3(escala, escala, 1f));
+                      float largura = Screen.width / escala;
+
+                      if (tarefaPresa != null)
+                      {
+                          float total = ShareXPlugin.Atraso28GB.Value;
+                          float feito = Mathf.Clamp01(1f - (fimCarregamento - Time.time) / total);
+                          var caixa = new Rect(largura / 2f - 200f, 300f, 400f, 90f);
+                          GUI.Box(caixa, "Carregando arquivo de 28 GB...\n(brincadeira)");
+                          Pintar(new Rect(caixa.x + 20f, caixa.y + 55f, 360f * feito, 20f), Color.green);
+                      }
+
+                      if (!SouShareX()) return;
+
+                      if (Time.time < fimFlash) Pintar(new Rect(0f, 0f, largura, 720f), new Color(1f, 1f, 1f, 0.8f));
+                      if (!Livre()) return;
+
+                      GUI.Label(new Rect(20f, 140f, 300f, 30f), "Voce e o ShareX");
+
+                      float x = 20f, y = 180f;
+
+                      var alvo = AlvoDaCamera();
+                      if (Botao(new Rect(x, y, 130f, 70f), Rotulo("FOTO", Estado.ProntoFoto),
+                          new Color(0.1f, 0.5f, 0.9f), alvo != null && Time.time >= Estado.ProntoFoto))
+                      {
+                          Estado.Fotos.Add(alvo.PlayerId);
+                          Estado.ProntoFoto = Time.time + ShareXPlugin.CooldownFoto.Value;
+                          fimFlash = Time.time + 0.15f;
+                      }
+
+                      if (Botao(new Rect(x, y + 80f, 130f, 70f), "MOCHILA\n" + Estado.Fotos.Count + " foto(s)",
+                          new Color(0.6f, 0.4f, 0.1f), true))
+                          mochilaAberta = !mochilaAberta;
+
+                      if (Botao(new Rect(x, y + 160f, 130f, 70f), Rotulo("28 GB", Estado.Pronto28),
+                          new Color(0.4f, 0.1f, 0.6f), Time.time >= Estado.Pronto28))
+                      {
+                          Estado.Pronto28 = Time.time + ShareXPlugin.Cooldown28GB.Value;
+                          Estado.Enviar(Estado.Msg28GB, 0);
+                      }
+
+                      if (mochilaAberta) Mochila();
+                  }
+
+                  private void Mochila()
+                  {
+                      bool liberado = FotografouTodos();
+                      bool pronto = liberado && Time.time >= Estado.ProntoMatar;
+                      var fotos = new List<PlayerControl>();
+                      foreach (var p in Jogadores())
+                          if (Tripulante(p) && Estado.Fotos.Contains(p.PlayerId)) fotos.Add(p);
+
+                      GUI.Box(new Rect(165f, 180f, 500f, 60f + 110f * Mathf.Max(1, (fotos.Count + 3) / 4)),
+                          liberado ? Rotulo("MOCHILA - clique numa foto para eliminar", Estado.ProntoMatar)
+                                   : "MOCHILA - faltam fotos de tripulantes vivos");
+
+                      for (int i = 0; i < fotos.Count; i++)
+                      {
+                          var p = fotos[i];
+                          var r = new Rect(180f + (i % 4) * 120f, 230f + (i / 4) * 110f, 110f, 100f);
+                          Pintar(r, Color.white);
+                          Pintar(new Rect(r.x + 8f, r.y + 8f, 94f, 50f), (Color)Palette.PlayerColors[p.Data.DefaultOutfit.ColorId]);
+                          if (Botao(new Rect(r.x + 4f, r.y + 62f, 102f, 34f), p.Data.PlayerName,
+                              new Color(0.8f, 0.1f, 0.1f), pronto))
+                              Matar(p);
+                      }
+                  }
+
+                  private void Matar(PlayerControl alvo)
+                  {
+                      var eu = PlayerControl.LocalPlayer;
+                      if (!Tripulante(alvo) || alvo.inVent || eu.inVent) return;
+
+                      posicaoVolta = eu.transform.position;
+                      horaVolta = Time.time + 1f;
+                      Estado.ProntoMatar = Time.time + ShareXPlugin.CooldownMatar.Value;
+                      mochilaAberta = false;
+                      eu.CmdCheckMurder(alvo);
+                  }
+              }
+          }
+          FIM_DO_ARQUIVO
+      - name: Compilar
+        run: dotnet build ShareX.csproj -c Release -o saida
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ShareX
+          path: saida/ShareX.dll
